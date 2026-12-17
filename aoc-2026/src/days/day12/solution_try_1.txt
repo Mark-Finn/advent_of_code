@@ -1,0 +1,310 @@
+use std::collections::{HashMap, HashSet};
+use itertools::Itertools;
+use pathfinding::prelude::{dijkstra_all};
+
+pub fn part1(input: &str) -> u64 {
+    let mut rooms = input.split("\r\n\r\n\r\n")
+        .map(parse_room)
+        .collect::<HashMap<_, _>>();
+    for depth in 0..8 {
+        let room_catalog: HashMap<_, _> = rooms
+            .iter()
+            .map(|(&id, room)| (id, room.graph.clone()))
+            .collect();
+        for (&id, r) in rooms.iter_mut() {
+            if depth != 7 || id == ('T' as u8) {
+                r.recur(depth, |id| room_catalog.get(id).unwrap()); // need to give rooms?
+            }
+        }
+    }
+    rooms.get(&('T' as u8)).unwrap().graph.edges.iter()
+        .find(|e| e.is_left_to_right())
+        .unwrap()
+        .weight
+}
+
+fn parse_room(input: &str) -> (u8, Room) {
+    let parts = input.split("\r\n\r\n").collect::<Vec<_>>();
+    let name_parts = parts[0].as_bytes();
+    let recursive = parts[1].lines()
+        .map(|line| line.as_bytes().to_vec())
+        .collect::<Vec<_>>();
+    let mundane = RoomGraph::mundane(&parts[2].lines()
+        .map(|line| line.as_bytes())
+        .collect::<Vec<_>>());
+    (name_parts[6], Room::new(recursive, mundane))
+}
+
+struct Room {
+    recursion_template: Vec<Vec<u8>>,
+    graph: RoomGraph,
+}
+
+impl Room {
+    fn new(recursion_template: Vec<Vec<u8>>, mundane: RoomGraph) -> Self {
+        Self { recursion_template, graph: mundane }
+    }
+
+    fn recur<'a>(&mut self, depth: u32, room_factory: impl Fn(&u8) -> &'a RoomGraph) {
+        let row_count = self.recursion_template.len() as u64;
+        self.graph = self.recursion_template.iter()
+            .map(|row| {
+                let col_count = row.len() as u64;
+                row.iter()
+                    .map(&room_factory)
+                    .enumerate()
+                    .fold(None, |acc: Option<RoomGraph>, (i, room)| {
+                        Some(match acc {
+                            None => room.clone(),
+                            Some(acc) => acc.domain_expansion(Direction::Right, (i as u64) * col_count.pow(depth), room),
+                        })
+                    })
+                    .unwrap()
+            })
+            .enumerate()
+            .fold(None, |acc: Option<RoomGraph>, (i, room)| {
+                Some(match acc {
+                    None => room.clone(),
+                    Some(acc) => acc.domain_expansion(Direction::Down, (i as u64) * row_count.pow(depth), &room),
+                })
+            })
+            .unwrap();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl Direction {
+    fn flip(&self) -> Direction {
+        match self {
+            Direction::Up => Direction::Down,
+            Direction::Down => Direction::Up,
+            Direction::Left => Direction::Right,
+            Direction::Right => Direction::Left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Node {
+    direction: Direction, // which side of the square is the node located on
+    distance: u64, // left to right on `Up` or `Down`, top to bottom on `Left` and `Right`
+}
+
+impl Node {
+    fn new(direction: Direction, distance: u64) -> Self {
+        Self { direction, distance }
+    }
+
+    fn to_tuple(&self) -> (u64, &Self) {
+        (self.distance, self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Edge {
+    a: Node,
+    b: Node,
+    weight: u64,
+}
+
+impl Edge {
+    fn new(a: Node, b: Node, weight: u64) -> Self {
+        Self { a, b, weight }
+    }
+
+    fn has(&self, n: Node) -> bool {
+        self.a == n || self.b == n
+    }
+
+    fn has_direction(&self, d: Direction) -> bool {
+        self.a.direction == d || self.b.direction == d
+    }
+
+    fn is_left_to_right(&self) -> bool {
+        self.a.direction == Direction::Left && self.b.direction == Direction::Right
+            || self.b.direction == Direction::Left && self.a.direction == Direction::Right
+    }
+
+    fn other(&self, n: Node) -> Option<Node> {
+        if self.a == n {
+            Some(self.b)
+        } else if self.b == n {
+            Some(self.a)
+        } else {
+            None
+        }
+    }
+
+    fn iter_nodes_mut(&mut self) -> impl Iterator<Item = &mut Node> {
+        [&mut self.a, &mut self.b].into_iter()
+    }
+}
+
+#[derive(Clone)]
+struct RoomGraph {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+}
+
+const PATH: u8 = '.' as u8;
+
+impl RoomGraph {
+    fn new(mut nodes: Vec<Node>, edges: Vec<Edge>) -> Self {
+        let connected: HashSet<_> = edges
+            .iter()
+            .flat_map(|edge| [edge.a, edge.b])
+            .collect();
+
+        // cull nodes without any edge connection. Pray this reduces enough nodes lol
+        nodes.retain(|node| connected.contains(node));
+
+        Self { nodes, edges }
+    }
+
+    fn mundane(grid: &[&[u8]]) -> Self {
+        // assume grid square with doors in middle of each side
+        use Direction::*;
+        let size = grid.len() as u8;
+        let mid = size / 2;
+        let mut edges = Vec::new();
+        let doors = [
+            (Node::new(Up, 0), (0, mid)),
+            (Node::new(Left, 0), (mid, 0)),
+            (Node::new(Down, 0), (size - 1, mid)),
+            (Node::new(Right, 0), (mid, size - 1))
+        ];
+        let nodes = doors.iter().map(|d| d.0).collect();
+        for (n1, start) in doors.iter() {
+            let costs = dijkstra_all(start, |&(r, c)| {
+                [(0i8, 1i8), (0, -1), (-1, 0), (1, 0)]
+                    .into_iter()
+                    .filter_map(move |(dr, dc)| {
+                        let nr = r.checked_add_signed(dr)?;
+                        let nc = c.checked_add_signed(dc)?;
+                        if nr < size && nc < size && grid[nr as usize][nc as usize] == PATH {
+                            Some(((nr, nc), 1u64))
+                        } else {
+                            None
+                        }
+                    })
+            });
+            for (n2, end) in doors.iter() {
+                if n1 > n2 && let Some(&(_, cost)) = costs.get(end) {
+                    edges.push(Edge::new(*n1, *n2, cost));
+                }
+            }
+        }
+        Self::new(nodes, edges)
+    }
+
+    fn domain_expansion(&self, direction: Direction, offset: u64, room: &RoomGraph) -> Self {
+        let flipped_direction = direction.flip();
+
+        // offset added room nodes and edges
+        let mut room = room.clone();
+        for n in &mut room.nodes {
+            if n.direction != direction && n.direction != flipped_direction {
+                n.distance += offset;
+            }
+        }
+        for e in &mut room.edges {
+            for n in e.iter_nodes_mut() {
+                if n.direction != direction && n.direction != flipped_direction {
+                    n.distance += offset;
+                }
+            }
+        }
+
+        let (mut edges, seem_edges_a): (Vec<_>, Vec<_>) = self.edges.clone().into_iter()
+            .partition(|e| !e.has_direction(direction));
+        let (offset_edges, seem_edges_b): (Vec<_>, Vec<_>) = room.edges.clone().into_iter()
+            .partition(|e| !e.has_direction(flipped_direction));
+        edges.extend(offset_edges);
+
+        let (u_turn_edges_a, edges_a): (Vec<_>, Vec<_>) = seem_edges_a.into_iter()
+            .partition(|e| e.a.direction == e.b.direction);
+        let (u_turn_edges_b, edges_b): (Vec<_>, Vec<_>) = seem_edges_b.into_iter()
+            .partition(|e| e.a.direction == e.b.direction);
+
+        //        _________   u-turn       (human make graphic, FYI)
+        //       /         \
+        //   ----|---------|--------- seam, a side
+        //   ----|---------|--------- seam, b side
+        //       ^ a       ^ b
+        //      /|\       /|\  -> need to do cartesian product on edges on a x b of u-turn
+        //
+        //   weight = both connected edges connected to u-turn + u-turn + 2 for transitions
+        Self::handle_u_turn(&mut edges, u_turn_edges_a, &edges_b);
+        Self::handle_u_turn(&mut edges, u_turn_edges_b, &edges_a);
+
+        let (mut nodes, nodes_a): (Vec<_>, Vec<_>) = self.nodes.clone().into_iter()
+            .partition(|n| n.direction != direction);
+        let (offset_nodes, nodes_b): (Vec<_>, Vec<_>) = room.nodes.clone().into_iter()
+            .partition(|n| n.direction != flipped_direction);
+        nodes.extend(offset_nodes);
+
+        let node_map_a: HashMap<_, _> = nodes_a.iter().map(|n| n.to_tuple()).collect();
+        let node_map_b: HashMap<_, _> = nodes_b.iter().map(|n| n.to_tuple()).collect();
+
+        // Vec<(Node with direction = direction, Node with direction = flipped_direction)>
+        let node_intersection: Vec<_> = node_map_a
+            .iter()
+            .filter_map(|(k, &v_a)| node_map_b.get(k).map(|&v_b| (v_a, v_b)))
+            .collect();
+        for (&node_a, &node_b) in node_intersection {
+            let matched_edges_a = edges_a
+                .iter()
+                .filter(|e| e.has(node_a));
+            let matched_edges_b = edges_b
+                .iter()
+                .filter(|e| e.has(node_b));
+            for (edge_a, edge_b) in matched_edges_a.cartesian_product(matched_edges_b) {
+                edges.push(Edge::new(
+                    edge_a.other(node_a).unwrap(),
+                    edge_b.other(node_b).unwrap(),
+                    edge_a.weight + edge_b.weight + 1,
+                ));
+            }
+        }
+
+        Self::new(nodes, edges)
+    }
+
+    fn handle_u_turn(edges: &mut Vec<Edge>, u_turn_edges: Vec<Edge>, edges_other: &Vec<Edge>) {
+        for u in u_turn_edges {
+            let matched_edges_a = edges_other
+                .iter()
+                .filter(|e| e.has(u.a));
+            let matched_edges_b = edges_other
+                .iter()
+                .filter(|e| e.has(u.b));
+            for (edge_a, edge_b) in matched_edges_a.cartesian_product(matched_edges_b) {
+                edges.push(Edge::new(
+                    edge_a.other(u.a).unwrap(),
+                    edge_b.other(u.b).unwrap(),
+                    edge_a.weight + edge_b.weight + u.weight + 2,
+                ));
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("example.txt");
+
+    #[test]
+    fn test_part1() {
+        assert_eq!(part1(EXAMPLE), 0);
+    }
+}
